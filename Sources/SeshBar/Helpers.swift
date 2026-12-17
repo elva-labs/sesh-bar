@@ -24,20 +24,8 @@ func roleColor(_ role: String) -> Color {
     return .secondary
 }
 
-/// Lower rank = more privileged; picks the default role shown per account.
-func roleRank(_ role: String) -> Int {
-    let lower = role.lowercased()
-    if lower.contains("admin") { return 0 }
-    if lower.contains("power") { return 1 }
-    if lower.contains("readonly") || lower.contains("read-only")
-        || lower.contains("viewonly") || lower.contains("view-only") { return 3 }
-    return 2
-}
-
-func defaultRole(for account: AccountInfo) -> String {
-    if let preferred = account.preferredRole, account.roles.contains(preferred) { return preferred }
-    return account.roles.sorted { roleRank($0) < roleRank($1) }.first ?? ""
-}
+/// Empty while the account's roles aren't loaded; switching then picks one.
+func defaultRole(for account: AccountInfo) -> String { account.defaultRole ?? "" }
 
 struct ExpiryInfo {
     let label: String

@@ -60,11 +60,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     private func updateTrayTitle() {
         guard let button = statusItem?.button else { return }
-        if let active = state.active {
-            button.title = " " + active.accountName
-        } else {
-            button.title = ""
-        }
+        button.title = state.trayTitle.map { " " + $0 } ?? ""
     }
 
     // MARK: - Popover / tray
@@ -104,7 +100,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     /// Keyboard navigation for the list while the popover is key: arrows move
-    /// the selection, Return switches, Escape clears the search then closes.
+    /// the selection, Return switches or assumes, Escape clears the search then closes.
     /// Instant, unanimated — this runs dozens of times a day.
     private func installKeyMonitor() {
         removeKeyMonitor()
@@ -119,6 +115,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             // ⌘1…⌘9: quick-select the Nth starred account.
             if modifiers == .command,
                self.state.accountSettingsTarget == nil, self.state.loginFlow == nil,
+               self.state.setPendingDelete == nil,
                let chars = event.charactersIgnoringModifiers, chars.count == 1,
                let digit = Int(chars), (1...9).contains(digit) {
                 self.state.quickSelect(digit)
@@ -131,6 +128,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             // dismisses it, everything else passes through to its fields.
             if self.state.accountSettingsTarget != nil {
                 if event.keyCode == 53 { self.state.accountSettingsTarget = nil; return nil }
+                return event
+            }
+            if self.state.setPendingDelete != nil {
+                if event.keyCode == 53 { self.state.setPendingDelete = nil; return nil }
                 return event
             }
             if self.state.loginFlow != nil {
@@ -190,12 +191,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     @objc func openSettings() {
         if settingsWindow == nil {
             let window = NSWindow(contentRect: .zero,
-                                  styleMask: [.titled, .closable],
+                                  styleMask: [.titled, .closable, .resizable],
                                   backing: .buffered, defer: false)
             window.title = "sesh-bar Settings"
             window.contentViewController = NSHostingController(rootView: SettingsView(state: state))
             window.isReleasedWhenClosed = false
-            window.setContentSize(NSSize(width: 480, height: 380))
+            window.contentMinSize = NSSize(width: 480, height: 380)
+            window.setContentSize(NSSize(width: 520, height: 560))
             window.center()
             settingsWindow = window
         }

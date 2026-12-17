@@ -23,11 +23,14 @@ public struct TokenResult: Sendable {
 /// True when AWS rejected the cached SSO token (revoked server-side, e.g.
 /// signed out of the organization) — the local cache is then worthless.
 public func isTokenRejection(_ error: Error) -> Bool {
-    error is AWSSSO.UnauthorizedException || error is AWSSSOOIDC.AccessDeniedException
+    if case SSOServiceError.tokenRejected = error { return true }
+    return error is AWSSSO.UnauthorizedException || error is AWSSSOOIDC.AccessDeniedException
 }
 
 public enum SSOServiceError: LocalizedError {
     case deviceCodeExpired
+    /// For providers other than the AWS SDK to report a rejected SSO token.
+    case tokenRejected
     case missingField(String)
     case noCredentials(accountId: String, roleName: String)
 
@@ -35,6 +38,8 @@ public enum SSOServiceError: LocalizedError {
         switch self {
         case .deviceCodeExpired:
             return "Device code expired — please try signing in again."
+        case .tokenRejected:
+            return "AWS rejected the sign-in."
         case .missingField(let name):
             return "AWS response was missing \(name)."
         case .noCredentials(let accountId, let roleName):

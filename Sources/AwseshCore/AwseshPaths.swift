@@ -4,7 +4,8 @@ import Foundation
 /// All tools read and write the same files, so the layout is contract, not
 /// implementation detail.
 public struct AwseshPaths: Sendable {
-    /// SSO session definitions: `<configDir>/sessions/<Name>.json`
+    /// SSO session definitions, `<configDir>/sessions/by-name/<sha256 of name>.json`,
+    /// and access sets, `<configDir>/profile-groups/group-<name>.json`
     public let configDir: URL
     /// Caches and preferences: `<dataDir>/storage/<area>/<key>.json`
     public let dataDir: URL

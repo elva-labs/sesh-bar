@@ -1,10 +1,13 @@
 import CryptoKit
 import Foundation
 
+func sha256Hex(_ string: String) -> String {
+    SHA256.hash(data: Data(string.utf8)).map { String(format: "%02x", $0) }.joined()
+}
+
 /// Token cache files are named by a 16-hex-character prefix of the SHA-256 of
-/// the SSO start URL — the same derivation `@awsesh/core` uses, so both tools
+/// the SSO start URL — the same derivation awsesh uses, so both tools
 /// resolve the same file for the same session.
 public func startUrlHash(_ startUrl: String) -> String {
-    let digest = SHA256.hash(data: Data(startUrl.utf8))
-    return digest.map { String(format: "%02x", $0) }.joined().prefix(16).lowercased()
+    String(sha256Hex(startUrl).prefix(16))
 }

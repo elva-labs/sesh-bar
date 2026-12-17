@@ -10,33 +10,15 @@ final class StartUrlHashTests: XCTestCase {
 }
 
 final class CredentialsFileTests: XCTestCase {
-    func testParseSerializeRoundTrip() {
-        let input = """
-        [default]
-        aws_access_key_id = AKIAEXAMPLE
-        aws_secret_access_key = secret
-        aws_session_token = tok
-
-        [other-tool]
-        aws_access_key_id = AKIAOTHER
-        region = eu-north-1
-        """
-        let sections = CredentialsFile.parse(input)
-        XCTAssertEqual(sections.map(\.section), ["default", "other-tool"])
-        let out = CredentialsFile.serialize(sections)
-        XCTAssertTrue(out.contains("[other-tool]\naws_access_key_id = AKIAOTHER\nregion = eu-north-1"))
-        XCTAssertTrue(out.hasSuffix("\n"))
-    }
-
     func testWritePreservesForeignSectionsAndReplacesOwn() throws {
         let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         let creds = RoleCredentials(accessKeyId: "AKIA1", secretAccessKey: "S1",
-                                    sessionToken: "T1", expiration: Date())
+                                    sessionToken: "T1", expiration: Date().addingTimeInterval(3600))
         let existing = "[keep-me]\naws_access_key_id = AKIAKEEP\n\n[dev]\naws_access_key_id = OLD\n"
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         try Data(existing.utf8).write(to: dir.appending(path: "credentials"))
 
-        try CredentialsFile.write(profileName: "dev", credentials: creds, region: "eu-north-1", awsDir: dir)
+        try CredentialsFile.write([.init(name: "dev", credentials: creds, region: "eu-north-1")], awsDir: dir.path)
 
         let content = try String(contentsOf: dir.appending(path: "credentials"), encoding: .utf8)
         XCTAssertTrue(content.contains("[keep-me]"))
@@ -45,10 +27,10 @@ final class CredentialsFileTests: XCTestCase {
         XCTAssertTrue(content.contains("aws_access_key_id = AKIA1"))
         XCTAssertTrue(content.contains("region = eu-north-1"))
         XCTAssertFalse(content.contains("OLD"))
-        XCTAssertEqual(CredentialsFile.listProfiles(awsDir: dir), ["keep-me", "dev"])
+        XCTAssertEqual(try CredentialsFile.listProfiles(awsDir: dir), ["keep-me", "dev"])
 
-        try CredentialsFile.removeProfile("dev", awsDir: dir)
-        XCTAssertEqual(CredentialsFile.listProfiles(awsDir: dir), ["keep-me"])
+        try CredentialsFile.remove(["dev"], awsDir: dir.path)
+        XCTAssertEqual(try CredentialsFile.listProfiles(awsDir: dir), ["keep-me"])
     }
 }
 
@@ -84,7 +66,7 @@ final class AwseshStoreCompatTests: XCTestCase {
     }
 
     func testTokenCacheRoundTripsWithJsDateFormat() throws {
-        try write(#"{"token":"tok-123","expiresAt":"2027-01-02T03:04:05.678Z","startUrl":"https://acme.awsapps.com/start"}"#,
+        try write(#"{"token":"tok-123","expiresAt":"2099-01-02T03:04:05.678Z","startUrl":"https://acme.awsapps.com/start"}"#,
                   to: "storage/token/\(startUrlHash("https://acme.awsapps.com/start")).json")
         let cache = try XCTUnwrap(store.token(startUrl: "https://acme.awsapps.com/start"))
         XCTAssertEqual(cache.token, "tok-123")
@@ -95,45 +77,53 @@ final class AwseshStoreCompatTests: XCTestCase {
         let data = try Data(contentsOf: paths.dataDir.appending(
             path: "storage/token/\(startUrlHash("https://acme.awsapps.com/start")).json"))
         let obj = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
-        XCTAssertEqual(obj["expiresAt"] as? String, "2027-01-02T03:04:05.678Z")
+        XCTAssertEqual(obj["expiresAt"] as? String, "2099-01-02T03:04:05.678Z")
     }
 
     func testPreferencesMatchObservedShapes() throws {
         try write(#"{"Elva":{"169634836316":"AdministratorAccess"}}"#, to: "storage/preference/preferred-roles.json")
         try write(#"{"Elva":"123456789012"}"#, to: "storage/preference/last-accounts.json")
         try write(#"{"session":"Elva"}"#, to: "storage/preference/last-session.json")
-        try write(#"{"session":"Elva","account":"123456789012","role":"AdministratorAccess"}"#,
+        try write(#"{"session":"Elva","account":"prod","role":"AdministratorAccess"}"#,
                   to: "storage/preference/last-selected.json")
 
         XCTAssertEqual(try store.preferredRoles(sessionName: "Elva")["169634836316"], "AdministratorAccess")
         XCTAssertEqual(try store.lastAccount(sessionName: "Elva"), "123456789012")
         XCTAssertEqual(try store.lastSession(), "Elva")
-        XCTAssertEqual(try store.lastSelected().role, "AdministratorAccess")
+        XCTAssertEqual(try store.lastSelected(),
+                       LastSelected(session: "Elva", account: "prod", role: "AdministratorAccess"))
     }
 
     func testSetCredentialWritesIniAndAllTrackingState() throws {
         let expiry = Date().addingTimeInterval(3600)
-        let result = try store.setCredential(
-            RoleCredentials(accessKeyId: "AKIA1", secretAccessKey: "S", sessionToken: "T", expiration: expiry),
+        let result = try store.credentials.set(.init(
+            credentials: RoleCredentials(accessKeyId: "AKIA1", secretAccessKey: "S", sessionToken: "T",
+                                         expiration: expiry),
             sessionName: "Elva", accountId: "123456789012", accountName: "prod",
-            roleName: "AdministratorAccess", region: "eu-north-1")
+            roleName: "AdministratorAccess", region: "eu-north-1"), validate: {})
 
         XCTAssertEqual(result.profileName, "default")
         XCTAssertTrue(result.isDefault)
-        XCTAssertEqual(CredentialsFile.listProfiles(awsDir: paths.awsDir), ["default"])
+        XCTAssertEqual(try CredentialsFile.listProfiles(awsDir: paths.awsDir), ["default"])
 
         let active = try store.activeCredentials()
         XCTAssertEqual(active.count, 1)
         XCTAssertEqual(active[0].accountId, "123456789012")
-        XCTAssertEqual(try store.lastSetCredential()?.roleName, "AdministratorAccess")
-        XCTAssertEqual(try store.lastSelected().session, "Elva")
+        XCTAssertEqual(try store.currentSelection(), .single(active[0]))
+        XCTAssertEqual(try store.lastSelected(),
+                       LastSelected(session: "Elva", account: "prod", role: "AdministratorAccess"))
+        XCTAssertEqual(try store.lastAccount(sessionName: "Elva"), "123456789012")
+        XCTAssertEqual(try store.lastProfiles(sessionName: "Elva"), ["123456789012": "default"])
         XCTAssertEqual(try store.lastSession(), "Elva")
+        // The selection lives in active.json now.
+        XCTAssertFalse(FileManager.default.fileExists(
+            atPath: paths.storageDir.appending(path: "credentials/last-set.json").path))
 
-        try store.clearCredential(accountId: "123456789012", roleName: "AdministratorAccess",
-                                  removeProfile: "default")
+        try store.credentials.clear(profileName: "default", sessionName: "Elva",
+                                    accountId: "123456789012", roleName: "AdministratorAccess")
         XCTAssertTrue(try store.activeCredentials().isEmpty)
-        XCTAssertNil(try store.lastSetCredential())
-        XCTAssertTrue(CredentialsFile.listProfiles(awsDir: paths.awsDir).isEmpty)
+        XCTAssertNil(try store.currentSelection())
+        XCTAssertTrue(try CredentialsFile.listProfiles(awsDir: paths.awsDir).isEmpty)
     }
 
     func testExpiredActiveCredentialsAreDroppedOnRead() throws {
@@ -153,7 +143,6 @@ final class RealFilesCompatTests: XCTestCase {
     func testRealFilesDecode() throws {
         let store = AwseshStore(paths: .standard())
         let sessions = try store.listSessions()
-        print("real sessions:", sessions.map(\.name))
         for session in sessions {
             _ = try store.token(startUrl: session.startUrl)          // decodes or nil
             _ = try store.accountCache(sessionName: session.name)    // decodes or nil
@@ -161,6 +150,8 @@ final class RealFilesCompatTests: XCTestCase {
         _ = try store.lastSelected()
         _ = try store.lastSession()
         _ = try store.activeCredentials()
+        _ = try store.currentSelection()
+        for file in try store.accessSets.files() { _ = try store.accessSets.read(file) }
         XCTAssertFalse(sessions.isEmpty, "expected at least one real session")
     }
 }

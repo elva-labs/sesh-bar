@@ -26,5 +26,6 @@ let package = Package(
             path: "Sources/SeshBar"
         ),
         .testTarget(name: "AwseshCoreTests", dependencies: ["AwseshCore"], path: "Tests/AwseshCoreTests"),
+        .testTarget(name: "SeshBarTests", dependencies: ["SeshBar", "AwseshCore"], path: "Tests/SeshBarTests"),
     ]
 )

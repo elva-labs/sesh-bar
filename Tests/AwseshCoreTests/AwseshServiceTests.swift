@@ -86,7 +86,7 @@ final class AwseshServiceTests: XCTestCase {
         _ = try await service.refreshAccounts(session: "Elva")
         let message = try await service.setCredentials(session: "Elva", account: "prod")
         XCTAssertTrue(message.contains("prod"))
-        XCTAssertTrue(message.contains("AdministratorAccess")) // first role fallback
+        XCTAssertTrue(message.contains("AdministratorAccess")) // most privileged role
 
         // INI written with session default region
         let ini = try String(contentsOf: paths.awsDir.appending(path: "credentials"), encoding: .utf8)
@@ -116,7 +116,7 @@ final class AwseshServiceTests: XCTestCase {
         XCTAssertTrue(try service.sessions().isEmpty)
         XCTAssertNil(try service.store.token(startUrl: "https://elva.awsapps.com/start"))
         XCTAssertTrue(try service.current().isEmpty)
-        XCTAssertTrue(CredentialsFile.listProfiles(awsDir: paths.awsDir).isEmpty)
+        XCTAssertTrue(try CredentialsFile.listProfiles(awsDir: paths.awsDir).isEmpty)
     }
 
     func testStarredRoundTrip() throws {
@@ -170,7 +170,7 @@ extension AwseshServiceTests {
         _ = try await service.setCredentials(session: "Other", account: "prod")
         XCTAssertEqual(Set(try service.current().map(\.profileName)), ["default", "other"])
         XCTAssertEqual(try service.current().first(where: \.isDefault)?.sessionName, "Elva")
-        XCTAssertEqual(Set(CredentialsFile.listProfiles(awsDir: paths.awsDir)), ["default", "other"])
+        XCTAssertEqual(Set(try CredentialsFile.listProfiles(awsDir: paths.awsDir)), ["default", "other"])
 
         // Re-switching within a session replaces only that profile's entry,
         // even for another role (which the SDK's account/role key misses).
@@ -200,6 +200,27 @@ extension AwseshServiceTests {
                                 profileName: "other")
         try service.removeSession(named: "Other")
         XCTAssertNil(service.sessionProfiles.profile(session: "Other"))
+    }
+
+    func testSavePreferencesLeavesOutWhatIsNotGiven() throws {
+        let save = { (region: String?, names: [String: String]) in
+            try self.service.savePreferences(session: "Elva", accountId: "111111111111", accountName: "prod",
+                                             defaultRole: nil, region: region, profileNamesByRole: names)
+        }
+        try save("us-west-2", ["ReadOnly": "prod-ro"])
+        try save(nil, ["Admin": "prod-admin"])
+        XCTAssertEqual(try service.store.preferredRegions(sessionName: "Elva"), ["111111111111": "us-west-2"])
+        XCTAssertEqual(try service.store.profileNames(sessionName: "Elva", accountName: "prod"),
+                       ["ReadOnly": "prod-ro", "Admin": "prod-admin"])
+    }
+
+    func testCreatingASessionRefusesAnExistingName() throws {
+        let other = SSOSession(name: "Elva", startUrl: "https://other.awsapps.com/start",
+                               ssoRegion: "eu-west-1", defaultRegion: "eu-west-1")
+        XCTAssertThrowsError(try service.saveSession(other, profileName: "", creating: true))
+        XCTAssertEqual(try service.store.session(named: "Elva")?.startUrl, "https://elva.awsapps.com/start")
+        try service.saveSession(other)
+        XCTAssertEqual(try service.store.session(named: "Elva")?.startUrl, other.startUrl)
     }
 
     func testSavePreferencesSetsAndClears() async throws {
