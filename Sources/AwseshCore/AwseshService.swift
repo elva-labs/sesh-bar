@@ -1,6 +1,6 @@
 import Foundation
 
-/// UI-facing view models, mirroring the shapes the Glaze app exposed over IPC.
+/// UI-facing view models.
 public struct SessionInfo: Hashable, Sendable {
     public let name: String
     public let startUrl: String
@@ -16,12 +16,19 @@ public struct SessionInfo: Hashable, Sendable {
 public struct AccountInfo: Hashable, Sendable, Identifiable {
     public let accountId: String
     public let name: String
+    /// Empty until they've been fetched under the current sign-in.
     public let roles: [String]
+    /// False when `roles` still has to be fetched; see `loadRoles`.
+    public let rolesLoaded: Bool
     public let preferredRole: String?
     public let preferredRegion: String?
+    /// Configured CLI profile names by role, whether or not roles are loaded.
     public let profileNames: [String: String]
     public let starred: Bool
     public var id: String { accountId }
+
+    /// The role a switch uses unless told otherwise, or nil while no roles are loaded.
+    public var defaultRole: String? { AwseshCore.defaultRole(of: roles, preferred: preferredRole) }
 }
 
 public struct CredentialInfo: Hashable, Sendable {
@@ -33,13 +40,36 @@ public struct CredentialInfo: Hashable, Sendable {
     public let expiration: String?
     public let isDefault: Bool
     public let region: String?
+
+    init(_ credential: ActiveCredential) {
+        profileName = credential.profileName
+        accountId = credential.accountId
+        accountName = credential.accountName
+        roleName = credential.roleName
+        sessionName = credential.sessionName
+        expiration = credential.expiration
+        isDefault = credential.isDefault || credential.profileName == "default"
+        region = credential.region
+    }
+}
+
+/// What the user activated last, as far as it's still live.
+public enum SelectionInfo: Hashable, Sendable {
+    case single(CredentialInfo)
+    /// The set's live profiles, out of the `memberCount` it was assumed with.
+    case accessSet(name: String, live: [CredentialInfo], memberCount: Int)
+    /// Independent profiles with no single current one.
+    case profiles([CredentialInfo])
 }
 
 public enum AwseshServiceError: LocalizedError {
     case unknownSession(String)
     case notSignedIn(String)
+    /// The sign-in was replaced or removed while a request was under way.
+    case signInChanged(String)
     case unknownAccount(String)
     case noRole(String)
+    case roleUnavailable(role: String, account: String)
     case loginTimedOut(String)
     case nothingActive
 
@@ -47,16 +77,17 @@ public enum AwseshServiceError: LocalizedError {
         switch self {
         case .unknownSession(let name): return "Unknown awsesh session: \(name)"
         case .notSignedIn(let name): return "Not signed in to \(name). Sign in first."
+        case .signInChanged(let name): return "The sign-in to \(name) changed meanwhile. Try again."
         case .unknownAccount(let name): return "Unknown account: \(name)"
         case .noRole(let account): return "No role available for \(account)"
+        case .roleUnavailable(let role, let account): return "Role \(role) is not available for \(account)"
         case .loginTimedOut(let name): return "Sign-in to \(name) timed out or was denied"
         case .nothingActive: return "No active AWS session"
         }
     }
 }
 
-/// Orchestrates store + SSO network calls with the same behavior as the
-/// Glaze app's `main/services/awsesh.ts`.
+/// Orchestrates the shared store and the SSO network calls.
 public struct AwseshService: Sendable {
     public let store: AwseshStore
     public let starred: StarredStore
@@ -87,32 +118,35 @@ public struct AwseshService: Sendable {
     }
 
     public func current() throws -> [CredentialInfo] {
-        try store.activeCredentials().map { cred in
-            CredentialInfo(profileName: cred.profileName, accountId: cred.accountId,
-                           accountName: cred.accountName, roleName: cred.roleName,
-                           sessionName: cred.sessionName, expiration: cred.expiration,
-                           isDefault: cred.isDefault || cred.profileName == "default",
-                           region: cred.region)
+        try store.activeCredentials().map(CredentialInfo.init)
+    }
+
+    /// What was activated last, in this app or another awsesh client.
+    public func currentSelection() throws -> SelectionInfo? {
+        switch try store.currentSelection() {
+        case .single(let credential): return .single(CredentialInfo(credential))
+        case .accessSet(let name, _, let members, let live):
+            return .accessSet(name: name, live: live.map(CredentialInfo.init), memberCount: members.count)
+        case .profiles(let credentials): return .profiles(credentials.map(CredentialInfo.init))
+        case nil: return nil
         }
     }
 
-    public func accounts(session: String) throws -> [AccountInfo] {
-        let cached = try store.accountCache(sessionName: session)?.accounts ?? []
-        let roles = try store.preferredRoles(sessionName: session)
-        let regions = try store.preferredRegions(sessionName: session)
-        let starredIds = starred.starredIds(session: session)
-        return try cached.map { account in
-            var profiles: [String: String] = [:]
-            for role in account.roles {
-                if let p = try store.profileName(sessionName: session, accountName: account.name, roleName: role) {
-                    profiles[role] = p
-                }
-            }
-            return AccountInfo(accountId: account.accountId, name: account.name, roles: account.roles,
-                               preferredRole: roles[account.accountId],
-                               preferredRegion: regions[account.accountId],
-                               profileNames: profiles,
-                               starred: starredIds.contains(account.accountId))
+    public func accounts(session sessionName: String) throws -> [AccountInfo] {
+        guard let session = try store.session(named: sessionName),
+              let cache = try store.accountCache(sessionName: sessionName) else { return [] }
+        let scope = try store.token(startUrl: session.startUrl)?.roleScope(for: session)
+        let roles = try store.preferredRoles(sessionName: sessionName)
+        let regions = try store.preferredRegions(sessionName: sessionName)
+        let names = try store.storage.preference("profile-names")
+        let starredIds = starred.starredIds(session: sessionName)
+        return cache.scoped(to: scope).accounts.map { account in
+            AccountInfo(accountId: account.accountId, name: account.name,
+                        roles: account.roles, rolesLoaded: account.rolesLoaded,
+                        preferredRole: roles[account.accountId],
+                        preferredRegion: regions[account.accountId],
+                        profileNames: names.strings(at: sessionName, account.name).filter { !$0.value.isEmpty },
+                        starred: starredIds.contains(account.accountId))
         }
     }
 
@@ -120,73 +154,72 @@ public struct AwseshService: Sendable {
 
     /// Refresh a session's accounts (and each account's roles) from AWS,
     /// then persist the cache. Returns the merged view.
+    ///
+    /// If AWS fails partway, what was fetched is kept, accounts not reached
+    /// keep the roles they had, and the error is thrown.
     public func refreshAccounts(session sessionName: String) async throws -> [AccountInfo] {
-        let session = try requireSession(sessionName)
-        let token = try requireToken(session)
-        let provider = providerFactory(session.ssoRegion)
-        do {
-            var accounts = try await provider.listAccounts(token: token.token)
+        let signIn = try requireSignIn(sessionName)
+        let failure = try await request(signIn) { provider in
+            var accounts = try await provider.listAccounts(token: signIn.token.token)
+            var failure: Error?
             for i in accounts.indices where !accounts[i].rolesLoaded {
-                accounts[i].roles = try await provider.listRoles(token: token.token, accountId: accounts[i].accountId)
-                accounts[i].rolesLoaded = true
+                do {
+                    accounts[i].roles = try await provider.listRoles(token: signIn.token.token,
+                                                                     accountId: accounts[i].accountId)
+                    accounts[i].rolesLoaded = true
+                } catch where !isTokenRejection(error) {
+                    failure = error
+                    break
+                }
             }
-            try store.saveAccountCache(AccountCache(accounts: accounts,
-                                                    lastUpdated: Date().timeIntervalSince1970 * 1000),
-                                       sessionName: sessionName)
-        } catch where isTokenRejection(error) {
-            try invalidateToken(for: session)
-            throw AwseshServiceError.notSignedIn(sessionName)
+            try saveAccounts(accounts, for: signIn)
+            return failure
         }
+        if let failure { throw failure }
         return try self.accounts(session: sessionName)
     }
 
-    /// AWS rejected the token even though it hadn't expired locally — drop
-    /// the cache so the UI degrades to "Not signed in" instead of erroring.
-    private func invalidateToken(for session: SSOSession) throws {
-        try store.removeToken(startUrl: session.startUrl)
+    /// Fetch an account's roles unless they're already loaded.
+    @discardableResult
+    public func loadRoles(session sessionName: String, accountId: String,
+                          refresh: Bool = false) async throws -> AccountInfo {
+        let signIn = try requireSignIn(sessionName)
+        guard let account = try cachedAccounts(signIn).first(where: { $0.accountId == accountId }) else {
+            throw AwseshServiceError.unknownAccount(accountId)
+        }
+        if refresh || !account.rolesLoaded { _ = try await fetchRoles(accountId: accountId, for: signIn) }
+        guard let info = try accounts(session: sessionName).first(where: { $0.accountId == accountId }) else {
+            throw AwseshServiceError.unknownAccount(accountId)
+        }
+        return info
     }
 
-    /// Switch the session's AWS profile to the given account/role.
-    /// Role and region fall back to preferences, then to the account's first
-    /// role / the session's default region — exactly like the Glaze app.
-    /// The profile is the role's own name if set, else the session's, else
-    /// `default`, so sessions with distinct profiles stay active side by side.
+    /// Switch to the given account and role, leaving other profiles live.
+    ///
+    /// Without a role, the preferred one is used if it's available, otherwise
+    /// the most privileged. The region falls back to the account's preference,
+    /// then to the session's default. The profile is the role's own name if
+    /// set, else the session's, else `default`.
     @discardableResult
     public func setCredentials(session sessionName: String, account accountRef: String,
                                role: String? = nil, region: String? = nil) async throws -> String {
-        let session = try requireSession(sessionName)
-        let token = try requireToken(session)
-        let cached = try store.accountCache(sessionName: sessionName)?.accounts ?? []
-        guard let account = cached.first(where: { $0.accountId == accountRef || $0.name == accountRef }) else {
+        let signIn = try requireSignIn(sessionName)
+        let cached = try cachedAccounts(signIn)
+        guard let account = cached.first(where: { $0.accountId == accountRef })
+                ?? cached.first(where: { $0.name == accountRef }) else {
             throw AwseshServiceError.unknownAccount(accountRef)
         }
-        let roleName = try role
-            ?? store.preferredRoles(sessionName: sessionName)[account.accountId]
-            ?? account.roles.first
-        guard let roleName else { throw AwseshServiceError.noRole(account.name) }
-
-        let resolvedRegion = try region
-            ?? store.preferredRegions(sessionName: sessionName)[account.accountId]
-            ?? session.defaultRegion
-        let profileName = try store.profileName(sessionName: sessionName,
-                                                accountName: account.name, roleName: roleName)
-            ?? sessionProfiles.profile(session: sessionName)
-
-        let provider = providerFactory(session.ssoRegion)
-        let credentials: RoleCredentials
-        do {
-            credentials = try await provider.getCredentials(token: token.token,
-                                                            accountId: account.accountId,
-                                                            roleName: roleName)
-        } catch where isTokenRejection(error) {
-            try invalidateToken(for: session)
-            throw AwseshServiceError.notSignedIn(sessionName)
+        let roleName = try await resolveRole(role.flatMap(nonEmpty), account: account, signIn: signIn)
+        let credentials = try await request(signIn) {
+            try await $0.getCredentials(token: signIn.token.token, accountId: account.accountId,
+                                        roleName: roleName)
         }
-        let result = try store.setCredential(credentials, sessionName: sessionName,
-                                             accountId: account.accountId, accountName: account.name,
-                                             roleName: roleName, region: resolvedRegion,
-                                             profileName: profileName)
-        try store.savePreferredRole(roleName, sessionName: sessionName, accountId: account.accountId)
+        let result = try store.credentials.set(
+            .init(credentials: credentials, sessionName: sessionName,
+                  accountId: account.accountId, accountName: account.name, roleName: roleName,
+                  region: region.flatMap(nonEmpty) ?? preferredRegion(of: account.accountId, signIn: signIn),
+                  fallbackProfile: sessionProfiles.profile(session: sessionName), preferRole: true),
+            validate: { try verify(signIn) })
         return "Switched to \(account.name) (\(roleName)) — profile \"\(result.profileName)\""
     }
 
@@ -218,50 +251,85 @@ public struct AwseshService: Sendable {
     // MARK: - Session management
 
     /// A nil profile leaves the session's profile as is; empty or
-    /// "default" resets it to `[default]`.
-    public func saveSession(_ session: SSOSession, profileName: String? = nil) throws {
-        try store.saveSession(session)
+    /// "default" resets it to `[default]`. `creating` refuses a name already in use.
+    public func saveSession(_ session: SSOSession, profileName: String? = nil, creating: Bool = false) throws {
+        try AwseshValidation.startUrl(session.startUrl)
+        try AwseshValidation.region(session.ssoRegion)
+        try AwseshValidation.region(session.defaultRegion)
+        let profile = profileName?.trimmingCharacters(in: .whitespaces) ?? ""
+        // A name from before the rule may stay; only a new one is checked.
+        if !profile.isEmpty, profile != sessionProfiles.profile(session: session.name) {
+            try AwseshValidation.profileName(profile)
+        }
+        try store.saveSession(session, creating: creating)
         if let profileName { try sessionProfiles.setProfile(profileName, session: session.name) }
     }
 
     /// Remove a session along with its token and tracked credentials/profiles.
     public func removeSession(named name: String) throws {
         let session = try? store.session(named: name)
-        try store.clearSessionCredentials(sessionName: name, removeProfiles: true)
+        try store.credentials.clearSession(name)
         if let session { try store.removeToken(startUrl: session.startUrl) }
         try store.removeSession(named: name)
         try sessionProfiles.setProfile(nil, session: name)
     }
 
+    /// Remove a session's credentials and its token. The credentials go first:
+    /// if that fails, the session stays signed in and the user can try again.
     public func signOut(session name: String) throws {
         let session = try requireSession(name)
+        try store.credentials.clearSession(name)
         try store.removeToken(startUrl: session.startUrl)
-        try store.clearSessionCredentials(sessionName: name, removeProfiles: true)
+        // A switch under way may have written more before the token was gone.
+        try store.credentials.clearSession(name)
     }
 
-    /// Unset the active default profile without touching other sessions.
+    /// Unset the active credential without touching other sessions.
     public func clearActive() throws -> [CredentialInfo] {
-        let list = try current()
-        if let active = list.first(where: \.isDefault) ?? list.first {
-            try store.clearCredential(accountId: active.accountId, roleName: active.roleName,
-                                      removeProfile: active.profileName)
-        }
+        if let active = try activeCredential() { try clear(credential: active) }
         return try current()
     }
 
-    /// The console URL for the active credential (or the dashboard when the
-    /// session has no valid token).
-    public func consoleURL() throws -> URL {
-        let list = try current()
-        guard let active = list.first(where: \.isDefault) ?? list.first else {
-            throw AwseshServiceError.nothingActive
+    /// Clear one live credential: stop tracking it and remove its profile from
+    /// `~/.aws/credentials`. The same role stays live under other profiles.
+    public func clear(credential: CredentialInfo) throws {
+        try store.credentials.clear(profileName: credential.profileName, sessionName: credential.sessionName,
+                                    accountId: credential.accountId, roleName: credential.roleName)
+    }
+
+    private func activeCredential() throws -> CredentialInfo? {
+        try Self.activeCredential(in: current(), selection: currentSelection())
+    }
+
+    /// The one live credential to show as active: `[default]`, else what was
+    /// activated last (an access set's first live member), else the newest.
+    public static func activeCredential(in current: [CredentialInfo],
+                                        selection: SelectionInfo?) -> CredentialInfo? {
+        if let credential = current.first(where: \.isDefault) { return credential }
+        let selected: CredentialInfo?
+        switch selection {
+        case .single(let credential): selected = credential
+        case .accessSet(_, let live, _): selected = live.first
+        case .profiles, nil: selected = nil
         }
-        let session = try requireSession(active.sessionName)
+        return current.first { $0 == selected } ?? current.last
+    }
+
+    /// The console URL for the active credential.
+    public func consoleURL() throws -> URL {
+        guard let active = try activeCredential() else { throw AwseshServiceError.nothingActive }
+        return try consoleURL(for: active)
+    }
+
+    /// The console URL for a credential's account and role, or the portal's
+    /// dashboard when the session has no valid token.
+    public func consoleURL(for credential: CredentialInfo) throws -> URL {
+        let session = try requireSession(credential.sessionName)
         let urlString: String
         if (try? store.token(startUrl: session.startUrl)) != nil {
             urlString = SSOService.accountURL(startUrl: session.startUrl,
-                                              accountId: active.accountId,
-                                              roleName: active.roleName)
+                                              accountId: credential.accountId,
+                                              roleName: credential.roleName)
         } else {
             urlString = SSOService.dashboardURL(startUrl: session.startUrl)
         }
@@ -275,30 +343,16 @@ public struct AwseshService: Sendable {
         try starred.setStarred(value, session: session, accountId: accountId)
     }
 
-    /// Persist the account-settings sheet in one call. Empty region clears
-    /// the override (an improvement over the Glaze app, which couldn't);
-    /// empty profile names clear the custom profile for that role.
+    /// Persist the account-settings sheet in one change. Nil and roles left
+    /// out stay as they are. An empty region clears the override; empty
+    /// profile names clear the custom profile for that role.
     public func savePreferences(session: String, accountId: String, accountName: String,
                                 defaultRole: String?, region: String?,
                                 profileNamesByRole: [String: String]) throws {
-        if let defaultRole, !defaultRole.isEmpty {
-            try store.savePreferredRole(defaultRole, sessionName: session, accountId: accountId)
-        }
-        let trimmedRegion = region?.trimmingCharacters(in: .whitespaces) ?? ""
-        if trimmedRegion.isEmpty {
-            try store.removePreferredRegion(sessionName: session, accountId: accountId)
-        } else {
-            try store.savePreferredRegion(trimmedRegion, sessionName: session, accountId: accountId)
-        }
-        for (role, profile) in profileNamesByRole {
-            let trimmed = profile.trimmingCharacters(in: .whitespaces)
-            if trimmed.isEmpty {
-                try store.removeProfileName(sessionName: session, accountName: accountName, roleName: role)
-            } else {
-                try store.saveProfileName(trimmed, sessionName: session,
-                                          accountName: accountName, roleName: role)
-            }
-        }
+        try store.savePreferences(
+            sessionName: session, accountId: accountId, accountName: accountName,
+            defaultRole: defaultRole, region: region?.trimmingCharacters(in: .whitespaces),
+            profileNamesByRole: profileNamesByRole.mapValues { $0.trimmingCharacters(in: .whitespaces) })
     }
 
     // MARK: - Helpers
@@ -315,5 +369,99 @@ public struct AwseshService: Sendable {
             throw AwseshServiceError.notSignedIn(session.name)
         }
         return token
+    }
+
+    /// A session with the sign-in its requests are made under.
+    struct SignIn: Sendable {
+        let session: SSOSession
+        let token: TokenCache
+        let scope: String
+    }
+
+    func requireSignIn(_ sessionName: String) throws -> SignIn {
+        let session = try requireSession(sessionName)
+        let token = try requireToken(session)
+        return SignIn(session: session, token: token, scope: token.roleScope(for: session))
+    }
+
+    func verify(_ signIn: SignIn) throws {
+        guard try store.isCurrent(scope: signIn.scope, sessionName: signIn.session.name) else {
+            throw AwseshServiceError.signInChanged(signIn.session.name)
+        }
+    }
+
+    /// Run an AWS request. If AWS rejects the token even though it hadn't
+    /// expired locally, drop it so the UI degrades to "Not signed in".
+    func request<T>(_ signIn: SignIn,
+                    _ body: (any SSOProviding) async throws -> T) async throws -> T {
+        do {
+            return try await body(providerFactory(signIn.session.ssoRegion))
+        } catch where isTokenRejection(error) {
+            try store.removeToken(rejected: signIn.token)
+            throw AwseshServiceError.notSignedIn(signIn.session.name)
+        }
+    }
+
+    /// Cached accounts, with roles only if they belong to this sign-in.
+    func cachedAccounts(_ signIn: SignIn) throws -> [Account] {
+        try store.accountCache(sessionName: signIn.session.name)?.scoped(to: signIn.scope).accounts ?? []
+    }
+
+    /// Cache a fresh account list. Accounts without roles in it keep the ones
+    /// already loaded under the same sign-in.
+    func saveAccounts(_ accounts: [Account], for signIn: SignIn) throws {
+        let updated = try store.updateAccountCache(sessionName: signIn.session.name, scope: signIn.scope) { cache in
+            let previous = cache?.scoped(to: signIn.scope)
+            return AccountCache(accounts: accounts.map { account in
+                guard !account.rolesLoaded, let known = previous?.account(account.accountId),
+                      known.rolesLoaded else { return account }
+                var account = account
+                account.roles = known.roles
+                account.rolesLoaded = true
+                return account
+            }, roleScope: signIn.scope)
+        }
+        if updated == nil { throw AwseshServiceError.signInChanged(signIn.session.name) }
+    }
+
+    func fetchRoles(accountId: String, for signIn: SignIn) async throws -> [String] {
+        let roles = try await request(signIn) {
+            try await $0.listRoles(token: signIn.token.token, accountId: accountId)
+        }
+        let updated = try store.updateAccountCache(sessionName: signIn.session.name, scope: signIn.scope) { cache in
+            guard var cache = cache?.scoped(to: signIn.scope) else { throw AwseshStorageError.accountCacheMissing }
+            cache.roleScope = signIn.scope
+            for index in cache.accounts.indices where cache.accounts[index].accountId == accountId {
+                cache.accounts[index].roles = roles
+                cache.accounts[index].rolesLoaded = true
+            }
+            return cache
+        }
+        if updated == nil { throw AwseshServiceError.signInChanged(signIn.session.name) }
+        return roles
+    }
+
+    /// Check a requested role, or choose one, fetching the account's roles
+    /// when the cache can't answer.
+    func resolveRole(_ requested: String?, account: Account, signIn: SignIn) async throws -> String {
+        let preferred = try store.preferredRoles(sessionName: signIn.session.name)[account.accountId]
+        func choose(from roles: [String]) -> String? {
+            guard let requested else { return defaultRole(of: roles, preferred: preferred) }
+            return roles.contains(requested) ? requested : nil
+        }
+        if account.rolesLoaded, let role = choose(from: account.roles) { return role }
+        if let role = choose(from: try await fetchRoles(accountId: account.accountId, for: signIn)) { return role }
+        throw requested.map { AwseshServiceError.roleUnavailable(role: $0, account: account.name) }
+            ?? AwseshServiceError.noRole(account.name)
+    }
+
+    func preferredRegion(of accountId: String, signIn: SignIn) throws -> String {
+        try store.preferredRegions(sessionName: signIn.session.name)[accountId].flatMap(nonEmpty)
+            ?? signIn.session.defaultRegion
+    }
+
+    private func nonEmpty(_ value: String) -> String? {
+        let trimmed = value.trimmingCharacters(in: .whitespaces)
+        return trimmed.isEmpty ? nil : trimmed
     }
 }

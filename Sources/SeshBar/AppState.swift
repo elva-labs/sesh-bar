@@ -9,6 +9,14 @@ struct LoginFlow: Identifiable {
     let info: SSOLoginInfo
 }
 
+/// A transient message in the popover. With `signIn` it offers a button that
+/// starts that SSO session's sign-in, and stays up longer.
+struct Notice: Identifiable, Equatable {
+    let id = UUID()
+    let message: String
+    var signIn: String?
+}
+
 @MainActor
 final class AppState: ObservableObject {
     let service: AwseshService
@@ -16,33 +24,55 @@ final class AppState: ObservableObject {
     @Published var sessions: [SessionInfo] = []
     @Published var accounts: [String: [AccountInfo]] = [:]
     @Published var current: [CredentialInfo] = []
+    @Published var selection: SelectionInfo? = nil
+    @Published var accessSets: [AccessSet] = []
+    @Published var unreadableSets: [AccessSetList.Unreadable] = []
     @Published var isLoading = false
     @Published var switching: (session: String, accountId: String)? = nil
+    @Published var assumingSet: String? = nil
     @Published var loginFlow: LoginFlow? = nil
     @Published var loginError: String? = nil
-    @Published var notice: String? = nil
+    @Published var notice: Notice? = nil
     @Published var search = "" { didSet { clampSelection() } }
     @Published var selectedEntryID: String? = nil
     /// Bumped when the popover opens so the view refocuses the search field.
     @Published var focusToken = 0
     @Published var accountSettingsTarget: Entry? = nil
+    @Published var setPendingDelete: AccessSet? = nil
+    /// Set by the popover's "Edit…"; Settings opens that set's editor.
+    @Published var editSetRequest: String? = nil
 
     /// Fires when the active credential changes, so the tray can retitle.
     var onActiveChanged: (() -> Void)?
 
     private var loginTask: Task<Void, Never>?
+    /// The last problem `reload()` reported, so the 60 s timer doesn't repeat it.
+    private var lastReloadProblem: String?
 
     init(service: AwseshService = AwseshService()) {
         self.service = service
     }
 
+    /// The credential the header shows: `[default]`, else the last one activated.
     var active: CredentialInfo? {
-        current.first(where: \.isDefault) ?? current.first
+        AwseshService.activeCredential(in: current, selection: selection)
     }
 
-    /// The entry's live credential, newest first when it holds several.
-    func credential(for entry: Entry) -> CredentialInfo? {
-        current.last { $0.sessionName == entry.session.name && $0.accountId == entry.account.accountId }
+    /// The access set that was assumed last and still has live profiles.
+    var currentSet: AccessSet? { accessSets.first(where: \.isCurrent) }
+
+    /// The tray title: the default account; with no default profile, the
+    /// current access set, otherwise the account activated last.
+    var trayTitle: String? {
+        guard let active else { return nil }
+        return active.isDefault ? active.accountName : currentSet?.name ?? active.accountName
+    }
+
+    /// Everything the entry is live as: `[default]` first, then the rest
+    /// newest first. The same account can be live in several profiles.
+    func credentials(for entry: Entry) -> [CredentialInfo] {
+        let live = current.filter { $0.sessionName == entry.session.name && $0.accountId == entry.account.accountId }
+        return live.filter(\.isDefault) + live.filter { !$0.isDefault }.reversed()
     }
 
     /// The active credential outlives its SSO session (issued STS creds are
@@ -52,20 +82,37 @@ final class AppState: ObservableObject {
         return !(sessions.first { $0.name == active.sessionName }?.authenticated ?? false)
     }
 
-    // MARK: - Visible entries & keyboard selection
+    /// A switch or an assume is under way; the next one waits.
+    var isBusy: Bool { switching != nil || assumingSet != nil }
 
+    // MARK: - Visible items & keyboard selection
+
+    /// Equality covers the contents, not just the ID: SwiftUI compares entries
+    /// to decide whether a row has to pick up new roles or preferences.
     struct Entry: Identifiable, Equatable {
         let session: SessionInfo
         let account: AccountInfo
         var id: String { "\(session.name)|\(account.accountId)" }
-        static func == (lhs: Entry, rhs: Entry) -> Bool { lhs.id == rhs.id }
     }
 
+    /// A selectable row: an account or an access set.
+    enum Item: Identifiable {
+        case entry(Entry)
+        case accessSet(AccessSet)
+
+        var id: String {
+            switch self {
+            case .entry(let entry): return entry.id
+            case .accessSet(let set): return AppState.itemID(set: set.name)
+            }
+        }
+    }
+
+    /// Entry IDs hold a `|`, which set names can't, so the two never collide.
+    nonisolated static func itemID(set name: String) -> String { "set/\(name)" }
+
     private func matches(_ entry: Entry) -> Bool {
-        let term = search.trimmingCharacters(in: .whitespaces).lowercased()
-        guard !term.isEmpty else { return true }
-        let haystack = "\(entry.session.name) \(entry.account.name) \(entry.account.accountId) \(entry.account.roles.joined(separator: " "))".lowercased()
-        return term.split(separator: " ").allSatisfy { haystack.contains($0) }
+        searchMatches(search, in: accountSearchFields(session: entry.session.name, account: entry.account))
     }
 
     var starredEntries: [Entry] {
@@ -75,73 +122,98 @@ final class AppState: ObservableObject {
         }.filter(matches(_:))
     }
 
+    /// Access sets matching the search, in the order awsesh lists them.
+    var visibleSets: [AccessSet] {
+        accessSets.filter { searchMatches(search, in: accessSetSearchFields(name: $0.name, members: $0.members)) }
+    }
+
     func sessionEntries(_ session: SessionInfo) -> [Entry] {
         (accounts[session.name] ?? []).filter { !$0.starred }
             .map { Entry(session: session, account: $0) }
             .filter(matches(_:))
     }
 
-    /// Everything currently visible, in display order.
-    var visibleEntries: [Entry] {
-        starredEntries + sessions.flatMap { sessionEntries($0) }
+    /// Everything currently visible, in display order. A signed-out session
+    /// shows a sign-in row instead of its accounts.
+    var visibleItems: [Item] {
+        starredEntries.map(Item.entry) + visibleSets.map(Item.accessSet)
+            + sessions.filter(\.authenticated).flatMap { sessionEntries($0) }.map(Item.entry)
     }
 
     private func clampSelection() {
-        let visible = visibleEntries
+        let visible = visibleItems
         if let selected = selectedEntryID, visible.contains(where: { $0.id == selected }) { return }
         selectedEntryID = visible.first?.id
     }
 
     func moveSelection(_ delta: Int) {
-        let visible = visibleEntries
-        guard !visible.isEmpty else { return }
-        guard let selected = selectedEntryID,
-              let index = visible.firstIndex(where: { $0.id == selected }) else {
-            selectedEntryID = (delta >= 0 ? visible.first : visible.last)?.id
-            return
-        }
-        let next = min(max(index + delta, 0), visible.count - 1)
-        selectedEntryID = visible[next].id
+        selectedEntryID = movedSelection(in: visibleItems.map(\.id), from: selectedEntryID, by: delta)
+            ?? selectedEntryID
     }
 
     /// ⌘1…⌘9 switch to the Nth visible starred account.
     func quickSelect(_ number: Int) {
         let starred = starredEntries
-        guard (1...starred.count).contains(number) else { return }
-        let entry = starred[number - 1]
-        switchTo(session: entry.session.name, account: entry.account,
-                 role: defaultRole(for: entry.account))
+        guard let index = quickSelectIndex(number, count: starred.count) else { return }
+        let entry = starred[index]
+        switchTo(session: entry.session.name, account: entry.account, role: entry.account.defaultRole)
     }
 
     func activateSelection() {
         guard let selected = selectedEntryID,
-              let entry = visibleEntries.first(where: { $0.id == selected }) else { return }
-        switchTo(session: entry.session.name, account: entry.account,
-                 role: defaultRole(for: entry.account))
+              let item = visibleItems.first(where: { $0.id == selected }) else { return }
+        switch item {
+        case .entry(let entry):
+            switchTo(session: entry.session.name, account: entry.account, role: entry.account.defaultRole)
+        case .accessSet(let set):
+            assume(set)
+        }
     }
 
     func popoverOpened() {
         reload()
         search = ""
-        selectedEntryID = visibleEntries.first?.id
+        selectedEntryID = visibleItems.first?.id
         focusToken += 1
     }
 
     // MARK: - Loading
 
+    /// Reads every part on its own: one that fails keeps what it had and the
+    /// rest still update. The first failure becomes the notice, once.
     func reload() {
-        do {
-            sessions = try service.sessions()
-            current = try service.current()
-            var map: [String: [AccountInfo]] = [:]
-            for session in sessions {
-                map[session.name] = try service.accounts(session: session.name)
+        var firstError: Error?
+        func attempt<T>(_ read: () throws -> T) -> T? {
+            do { return try read() } catch {
+                firstError = firstError ?? error
+                return nil
             }
-            accounts = map
-            onActiveChanged?()
-        } catch {
-            show(error)
         }
+
+        let loadedSessions = attempt { try service.sessions() }
+        if let loadedSessions { sessions = loadedSessions }
+        if let loadedCurrent = attempt({ try service.current() }) { current = loadedCurrent }
+        if let loadedSelection = attempt({ try service.currentSelection() }) { selection = loadedSelection }
+
+        let list = service.accessSets()
+        accessSets = list.sets
+        unreadableSets = list.unreadable
+
+        var map = loadedSessions == nil ? accounts : [:]
+        for session in loadedSessions ?? [] {
+            if let loaded = attempt({ try service.accounts(session: session.name) }) {
+                map[session.name] = loaded
+            } else {
+                map[session.name] = accounts[session.name] ?? []
+            }
+        }
+        accounts = map
+        clampSelection()
+        onActiveChanged?()
+
+        let problem = firstError?.localizedDescription
+        if let problem, problem != lastReloadProblem { post(problem) }
+        lastReloadProblem = problem
     }
 
     func refreshFromAWS() {
@@ -151,41 +223,71 @@ final class AppState: ObservableObject {
             for session in sessions where session.authenticated {
                 do {
                     accounts[session.name] = try await service.refreshAccounts(session: session.name)
-                } catch let error as AwseshServiceError {
-                    if case .notSignedIn(let name) = error {
-                        notice = "Signed out of \(name) — sign in again."
-                    } else {
-                        show(error)
-                    }
                 } catch {
-                    show(error)
+                    report(error)
                 }
             }
             reload()
         }
     }
 
+    /// Fetch an account's roles unless they're loaded, and update the cache
+    /// view. Throws for the caller to show next to what it's doing.
+    @discardableResult
+    func loadRoles(session: String, accountId: String) async throws -> AccountInfo {
+        let info = try await service.loadRoles(session: session, accountId: accountId)
+        accounts[session] = (accounts[session] ?? []).map { $0.accountId == accountId ? info : $0 }
+        return info
+    }
+
+    /// The context menu's "Load roles".
+    func loadRoles(for entry: Entry) {
+        Task {
+            do {
+                let info = try await loadRoles(session: entry.session.name, accountId: entry.account.accountId)
+                post("Loaded \(info.roles.count) role\(info.roles.count == 1 ? "" : "s") for \(entry.account.name)")
+            } catch {
+                report(error)
+            }
+        }
+    }
+
     // MARK: - Actions
 
     func switchTo(session: String, account: AccountInfo, role: String?) {
+        guard !isBusy else { return }
         switching = (session, account.accountId)
         Task {
             defer { switching = nil }
             do {
-                let message = try await service.setCredentials(
-                    session: session, account: account.name, role: role)
-                notice = message
-                reload()
-            } catch let error as AwseshServiceError {
-                if case .notSignedIn(let name) = error {
-                    notice = "Signed out of \(name) — sign in again."
-                } else {
-                    show(error)
-                }
-                reload()
+                // By ID, since names can repeat. Without a role the core
+                // fetches the account's roles and picks one.
+                post(try await service.setCredentials(
+                    session: session, account: account.accountId,
+                    role: role.flatMap { $0.isEmpty ? nil : $0 }))
             } catch {
-                show(error)
+                report(error)
             }
+            reload()
+        }
+    }
+
+    /// Assume every member of the set at once, each under its own profile.
+    func assume(_ set: AccessSet) {
+        guard !isBusy else { return }
+        guard !set.members.isEmpty else {
+            post("\(set.name) has no profiles yet. Add some with Edit….")
+            return
+        }
+        assumingSet = set.name
+        Task {
+            defer { assumingSet = nil }
+            do {
+                post(try await service.assumeAccessSet(named: set.name))
+            } catch {
+                report(error)
+            }
+            reload()
         }
     }
 
@@ -194,24 +296,58 @@ final class AppState: ObservableObject {
             try service.setStarred(!account.starred, session: session, accountId: account.accountId)
             reload()
         } catch {
-            show(error)
+            report(error)
         }
     }
 
-    func clearActive() {
+    func clear(_ credential: CredentialInfo) {
         do {
-            _ = try service.clearActive()
-            reload()
+            try service.clear(credential: credential)
         } catch {
-            show(error)
+            report(error)
+        }
+        reload()
+    }
+
+    func openConsole(for credential: CredentialInfo) {
+        do {
+            NSWorkspace.shared.open(try service.consoleURL(for: credential))
+        } catch {
+            report(error)
         }
     }
 
-    func openConsole() {
+    func copyProfileExport(_ profile: String) {
+        let command = exportCommand(profile: profile)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(command, forType: .string)
+        post("Copied \(command)")
+    }
+
+    // MARK: - Access sets
+
+    /// Saving and removing report to the Settings window that asks, which
+    /// shows the error next to the input. The list reloads either way, since
+    /// a failure can mean another client changed the set.
+    func saveAccessSet(name: String, members: [AccessSetMember], original: AccessSet?) throws {
+        defer { reload() }
+        try service.saveAccessSet(name: name, members: members, original: original)
+    }
+
+    func removeAccessSet(_ set: AccessSet) throws {
+        defer { reload() }
+        try service.removeAccessSet(set)
+    }
+
+    /// The popover's confirmed delete.
+    func deletePendingSet() {
+        guard let set = setPendingDelete else { return }
+        setPendingDelete = nil
         do {
-            NSWorkspace.shared.open(try service.consoleURL())
+            try removeAccessSet(set)
+            post("Deleted \(set.name)")
         } catch {
-            show(error)
+            report(error)
         }
     }
 
@@ -239,7 +375,7 @@ final class AppState: ObservableObject {
                     }
                 }
             } catch {
-                show(error)
+                report(error)
             }
         }
     }
@@ -253,49 +389,50 @@ final class AppState: ObservableObject {
     func signOut(session name: String) {
         do {
             try service.signOut(session: name)
-            reload()
         } catch {
-            show(error)
+            report(error)
         }
+        reload() // also after a failure: part of it may be done
     }
 
     // MARK: - Session management
 
-    func saveSession(_ session: SSOSession, profileName: String) {
-        do {
-            try service.saveSession(session, profileName: profileName)
-            reload()
-        } catch {
-            show(error)
-        }
+    func saveSession(_ session: SSOSession, profileName: String, creating: Bool) throws {
+        defer { reload() }
+        try service.saveSession(session, profileName: profileName, creating: creating)
     }
 
-    func removeSession(named name: String) {
-        do {
-            try service.removeSession(named: name)
-            reload()
-        } catch {
-            show(error)
-        }
+    func removeSession(named name: String) throws {
+        defer { reload() }
+        try service.removeSession(named: name)
     }
 
+    /// Throws for the card to show; on success closes it.
     func saveAccountSettings(entry: Entry, defaultRole: String?, region: String?,
-                             profileNamesByRole: [String: String]) {
-        do {
-            try service.savePreferences(session: entry.session.name,
-                                        accountId: entry.account.accountId,
-                                        accountName: entry.account.name,
-                                        defaultRole: defaultRole, region: region,
-                                        profileNamesByRole: profileNamesByRole)
-            accountSettingsTarget = nil
-            notice = "Saved settings for \(entry.account.name)"
-            reload()
-        } catch {
-            show(error)
-        }
+                             profileNamesByRole: [String: String]) throws {
+        try service.savePreferences(session: entry.session.name,
+                                    accountId: entry.account.accountId,
+                                    accountName: entry.account.name,
+                                    defaultRole: defaultRole, region: region,
+                                    profileNamesByRole: profileNamesByRole)
+        accountSettingsTarget = nil
+        post("Saved settings for \(entry.account.name)")
+        reload()
     }
 
-    private func show(_ error: Error) {
-        notice = error.localizedDescription
+    // MARK: - Notices
+
+    func post(_ message: String, signIn session: String? = nil) {
+        notice = Notice(message: message, signIn: session)
+    }
+
+    /// Show an error; a signed-out session gets a way to sign in. Nothing
+    /// starts until the user clicks it.
+    private func report(_ error: Error) {
+        if case AwseshServiceError.notSignedIn(let name) = error {
+            post("Signed out of \(name).", signIn: name)
+        } else {
+            post(error.localizedDescription)
+        }
     }
 }
