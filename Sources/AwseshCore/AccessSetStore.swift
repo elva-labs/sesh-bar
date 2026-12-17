@@ -131,11 +131,10 @@ struct AccessSetStore: Sendable {
         try ProfileBinding.validate(definition.profiles, allowEmpty: true)
         try locked {
             if let original { try checkUnchanged(original) }
-            let existing = try get(definition.name)
-            if existing != nil, original?.name != definition.name {
+            if original?.name != definition.name, try get(definition.name) != nil {
                 throw AccessSetError.alreadyExists(definition.name)
             }
-            try ProfileBinding.validateUniqueAccounts(definition.profiles, previous: existing?.profiles ?? [])
+            try ProfileBinding.validateUniqueAccounts(definition.profiles, previous: original?.profiles ?? [])
             try StagedFile(AwseshJSON.encode(definition) + Data("\n".utf8), beside: target).replace(target)
             guard let original, original.name != definition.name else { return }
             do {

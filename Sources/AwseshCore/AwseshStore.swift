@@ -178,12 +178,15 @@ public struct AwseshStore: Sendable {
     }
 
     /// Update the cache with something fetched under `scope`, provided that
-    /// sign-in is still the current one. Returns nil otherwise.
+    /// sign-in is still the current one. Returns nil otherwise. A cache that
+    /// can't be decoded counts as missing, so that a refresh repairs it.
     func updateAccountCache(sessionName: String, scope: String,
                             _ update: (AccountCache?) throws -> AccountCache) throws -> AccountCache? {
         try storage.locked {
             guard try isCurrent(scope: scope, sessionName: sessionName) else { return nil }
-            let updated = try update(accountCache(sessionName: sessionName))
+            let cache: AccountCache?
+            do { cache = try accountCache(sessionName: sessionName) } catch AwseshStorageError.invalidJSON { cache = nil }
+            let updated = try update(cache)
             try storage.commit([.write(updated, to: accountCachePath(sessionName))])
             return updated
         }

@@ -274,13 +274,17 @@ public struct AwseshService: Sendable {
         try sessionProfiles.setProfile(nil, session: name)
     }
 
+    /// Remove a session's credentials and its token. The credentials go first:
+    /// if that fails, the session stays signed in and the user can try again.
     public func signOut(session name: String) throws {
         let session = try requireSession(name)
+        try store.credentials.clearSession(name)
         try store.removeToken(startUrl: session.startUrl)
+        // A switch under way may have written more before the token was gone.
         try store.credentials.clearSession(name)
     }
 
-    /// Unset the active default profile without touching other sessions.
+    /// Unset the active credential without touching other sessions.
     public func clearActive() throws -> [CredentialInfo] {
         if let active = try activeCredential() { try clear(credential: active) }
         return try current()
@@ -294,8 +298,21 @@ public struct AwseshService: Sendable {
     }
 
     private func activeCredential() throws -> CredentialInfo? {
-        let list = try current()
-        return list.first(where: \.isDefault) ?? list.first
+        try Self.activeCredential(in: current(), selection: currentSelection())
+    }
+
+    /// The one live credential to show as active: `[default]`, else what was
+    /// activated last (an access set's first live member), else the newest.
+    public static func activeCredential(in current: [CredentialInfo],
+                                        selection: SelectionInfo?) -> CredentialInfo? {
+        if let credential = current.first(where: \.isDefault) { return credential }
+        let selected: CredentialInfo?
+        switch selection {
+        case .single(let credential): selected = credential
+        case .accessSet(_, let live, _): selected = live.first
+        case .profiles, nil: selected = nil
+        }
+        return current.first { $0 == selected } ?? current.last
     }
 
     /// The console URL for the active credential.

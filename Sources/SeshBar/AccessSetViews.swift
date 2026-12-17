@@ -28,6 +28,17 @@ struct ContentSizedScroll<Content: View>: View {
 
 // MARK: - Access set row
 
+extension AccessSet {
+    private var isFullyLive: Bool { liveMembers.count == members.count }
+
+    /// For a current set, whose members may not all be live.
+    var activeLabel: String {
+        isFullyLive ? "Active" : "Active · \(liveMembers.count)/\(members.count) live"
+    }
+
+    var activeTint: Color { isFullyLive ? .green : .orange }
+}
+
 struct AccessSetRow: View {
     @ObservedObject var state: AppState
     let accessSet: AccessSet
@@ -44,12 +55,6 @@ struct AccessSetRow: View {
         guard !isEmpty else { return "Empty — add profiles with Edit…" }
         let count = "\(accessSet.members.count) profile\(accessSet.members.count == 1 ? "" : "s")"
         return "\(count) · " + accessSet.members.map(\.alias).joined(separator: ", ")
-    }
-
-    /// Some of a current set's profiles may have expired.
-    private var activeLabel: String {
-        let live = accessSet.liveProfiles.count
-        return live < accessSet.members.count ? "Active · \(live)/\(accessSet.members.count) live" : "Active"
     }
 
     var body: some View {
@@ -71,8 +76,8 @@ struct AccessSetRow: View {
                 }
                 Spacer(minLength: 4)
                 if accessSet.isCurrent {
-                    ExpandablePill(systemImage: "checkmark.circle.fill", expandedText: activeLabel,
-                                   tint: accessSet.liveProfiles.count < accessSet.members.count ? .orange : .green)
+                    ExpandablePill(systemImage: "checkmark.circle.fill", expandedText: accessSet.activeLabel,
+                                   tint: accessSet.activeTint)
                 }
                 if isPending {
                     ProgressView().controlSize(.small)

@@ -29,6 +29,25 @@ final class CredentialsFileEditTests: XCTestCase {
         XCTAssertEqual(sandbox.strayFiles(), [])
     }
 
+    /// Comments above a header are about that section, not the one before it.
+    func testKeepsTheCommentsAboveTheNextSection() throws {
+        let rest = "# work account\n\n; ask Kim\n[work]\nb = 2\n# the end"
+        try sandbox.write("[dev]\na = 1\n# inside\nc = 3\n\n" + rest, to: "aws/credentials")
+        for _ in 1...2 { // again, to see that nothing piles up
+            try replace("dev", region: nil)
+            XCTAssertEqual(try sandbox.text("aws/credentials"),
+                           "[dev]\naws_access_key_id = NEW\naws_secret_access_key = secret\naws_session_token = session\n\n" + rest)
+        }
+        try CredentialsFile.remove(["dev"], awsDir: sandbox.paths.awsDir.path)
+        XCTAssertEqual(try sandbox.text("aws/credentials"), rest)
+        try CredentialsFile.remove(["work"], awsDir: sandbox.paths.awsDir.path)
+        XCTAssertEqual(try sandbox.text("aws/credentials"), "# work account\n\n; ask Kim\n# the end")
+
+        try sandbox.write("[dev]\r\na = 1\r\n\r\n# work\r\n[work]\r\n", to: "aws/credentials")
+        try CredentialsFile.remove(["dev"], awsDir: sandbox.paths.awsDir.path)
+        XCTAssertEqual(try sandbox.text("aws/credentials"), "# work\r\n[work]\r\n")
+    }
+
     func testAppendsAfterAMissingFinalNewlineAndKeepsCRLF() throws {
         try sandbox.write("[keep]\r\na = 1", to: "aws/credentials")
         try replace("dev", region: nil)
@@ -327,8 +346,10 @@ final class RoleTests: XCTestCase {
             XCTAssertThrowsError(try AwseshValidation.accessSetAlias(alias))
         }
         XCTAssertThrowsError(try AwseshValidation.accessSetName("Team"))
-        XCTAssertNoThrow(try AwseshValidation.region("us-gov-west-1"))
-        for region in ["", "us-east", "us-east-1 ", "US-EAST-1"] {
+        for region in ["us-gov-west-1", "eusc-de-east-1"] {
+            XCTAssertNoThrow(try AwseshValidation.region(region))
+        }
+        for region in ["", "e-east-1", "us-east", "us-east-1 ", "US-EAST-1"] {
             XCTAssertThrowsError(try AwseshValidation.region(region))
         }
         XCTAssertNoThrow(try AwseshValidation.startUrl("https://x.awsapps.com/start"))

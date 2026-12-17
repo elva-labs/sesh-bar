@@ -24,6 +24,7 @@ final class AppState: ObservableObject {
     @Published var sessions: [SessionInfo] = []
     @Published var accounts: [String: [AccountInfo]] = [:]
     @Published var current: [CredentialInfo] = []
+    @Published var selection: SelectionInfo? = nil
     @Published var accessSets: [AccessSet] = []
     @Published var unreadableSets: [AccessSetList.Unreadable] = []
     @Published var isLoading = false
@@ -52,19 +53,19 @@ final class AppState: ObservableObject {
         self.service = service
     }
 
-    /// The credential the header shows: `[default]`, else the first live one.
+    /// The credential the header shows: `[default]`, else the last one activated.
     var active: CredentialInfo? {
-        current.first(where: \.isDefault) ?? current.first
+        AwseshService.activeCredential(in: current, selection: selection)
     }
 
     /// The access set that was assumed last and still has live profiles.
     var currentSet: AccessSet? { accessSets.first(where: \.isCurrent) }
 
     /// The tray title: the default account; with no default profile, the
-    /// current access set, otherwise the first live account.
+    /// current access set, otherwise the account activated last.
     var trayTitle: String? {
-        if let credential = current.first(where: \.isDefault) { return credential.accountName }
-        return currentSet?.name ?? current.first?.accountName
+        guard let active else { return nil }
+        return active.isDefault ? active.accountName : currentSet?.name ?? active.accountName
     }
 
     /// Everything the entry is live as: `[default]` first, then the rest
@@ -192,6 +193,7 @@ final class AppState: ObservableObject {
         let loadedSessions = attempt { try service.sessions() }
         if let loadedSessions { sessions = loadedSessions }
         if let loadedCurrent = attempt({ try service.current() }) { current = loadedCurrent }
+        if let loadedSelection = attempt({ try service.currentSelection() }) { selection = loadedSelection }
 
         let list = service.accessSets()
         accessSets = list.sets
@@ -390,7 +392,7 @@ final class AppState: ObservableObject {
         } catch {
             report(error)
         }
-        reload() // also after a failure: the token may be gone already
+        reload() // also after a failure: part of it may be done
     }
 
     // MARK: - Session management

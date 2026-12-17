@@ -97,6 +97,53 @@ final class RoleLoadingTests: XCTestCase {
         XCTAssertEqual(try account(dev).roles, ["Developer"])
     }
 
+    func testRefreshRepairsAnUnreadableCache() async throws {
+        try cacheLazily(scope: scope)
+        let cache = "data/storage/accounts/by-name/\(sha256Hex("Elva")).json"
+        try sandbox.write("{", to: cache)
+        XCTAssertThrowsError(try service.accounts(session: "Elva"))
+        _ = try await service.refreshAccounts(session: "Elva")
+        XCTAssertEqual(try account(dev).roles, ["Developer"])
+    }
+
+    func testSignOutCanBeRetriedWhenClearingFails() async throws {
+        try cacheLazily(scope: scope)
+        try await service.setCredentials(session: "Elva", account: prod)
+        try sandbox.withReadOnly("aws") {
+            XCTAssertThrowsError(try service.signOut(session: "Elva"))
+        }
+        XCTAssertEqual(try service.sessions().map(\.authenticated), [true])
+        XCTAssertEqual(try service.current().count, 1)
+
+        try service.signOut(session: "Elva")
+        XCTAssertEqual(try service.sessions().map(\.authenticated), [false])
+        XCTAssertEqual(try service.current(), [])
+        XCTAssertEqual(try CredentialsFile.listProfiles(awsDir: sandbox.paths.awsDir), [])
+    }
+
+    func testTheActiveCredentialIsTheOneActivatedLast() throws {
+        func active() throws -> String? {
+            AwseshService.activeCredential(in: try service.current(),
+                                           selection: try service.currentSelection())?.profileName
+        }
+        XCTAssertNil(try active())
+        try sandbox.activate("1", profile: "one")
+        try sandbox.activate("2", profile: "two")
+        let three = try sandbox.activate("3", profile: "three")
+        XCTAssertEqual(try active(), "three")
+        // With the last one cleared nothing is selected: the newest counts.
+        try service.clear(credential: CredentialInfo(three))
+        XCTAssertNil(try service.currentSelection())
+        XCTAssertEqual(try active(), "two")
+        try sandbox.activate("4")
+        try sandbox.activate("1", profile: "one")
+        XCTAssertEqual(try active(), "default")
+
+        let live = try service.current()
+        XCTAssertEqual(AwseshService.activeCredential(
+            in: Array(live.dropFirst(2)), selection: .accessSet(name: "x", live: [live[2]], memberCount: 2)), live[2])
+    }
+
     func testProfileNamesShowBeforeRolesLoad() throws {
         try cacheLazily(scope: nil)
         try sandbox.store.saveProfileName("prod-ro", sessionName: "Elva", accountName: "prod",

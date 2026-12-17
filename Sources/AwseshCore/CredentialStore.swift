@@ -80,12 +80,13 @@ struct CredentialStore: Sendable {
         }
     }
 
-    /// Check that every alias is free, or already tracked for the same member.
+    /// Check that every alias is free, expired, or live for the same member.
     /// Returns the resolved AWS directory for `writeAccessSet` to compare.
     func checkAccessSet(_ bindings: [ProfileBinding]) throws -> String {
         try locked { file in
             let directory = try resolveAwsDirectory(file)
-            let targets = try Self.targets(bindings, state: file.read(now: Date()).state)
+            let now = Date()
+            let targets = try Self.targets(bindings, state: file.read(now: now).state, now: now)
             try CredentialsFile.checkCollisions(awsDir: directory, targets: targets)
             return directory
         }
@@ -100,7 +101,7 @@ struct CredentialStore: Sendable {
             try verifyAwsDirectory(file, expectedDirectory, "access set activation")
             let now = Date()
             var (state, original) = try file.read(now: now)
-            let targets = try Self.targets(members.map(\.binding), state: state)
+            let targets = try Self.targets(members.map(\.binding), state: state, now: now)
             let records = try members.map { member in
                 try Self.checkExpiration(member.credentials, now: now)
                 return ActiveCredential(
@@ -209,14 +210,17 @@ struct CredentialStore: Sendable {
         }
     }
 
-    /// Map each alias to whether it's already tracked for the same member.
-    private static func targets(_ bindings: [ProfileBinding], state: CredentialState) throws -> [String: Bool] {
+    /// Map each alias to whether its section in the AWS file is awsesh's own.
+    /// Only live credentials conflict. An expired one, whoever it was for, is
+    /// shown nowhere and can't be cleared, so it gives its profile up.
+    private static func targets(_ bindings: [ProfileBinding], state: CredentialState,
+                                now: Date) throws -> [String: Bool] {
         try ProfileBinding.validate(bindings, allowEmpty: false)
         try ProfileBinding.validateUniqueAccounts(bindings, previous: [])
         var targets: [String: Bool] = [:]
         for binding in bindings {
             let tracked = state.active.map(\.credential).filter { $0.profileName == binding.alias }
-            guard tracked.allSatisfy({
+            guard tracked.filter({ $0.isActive(at: now) }).allSatisfy({
                 !$0.isDefault && $0.sessionName == binding.sessionName
                     && $0.accountId == binding.accountId && $0.roleName == binding.roleName
             }) else {

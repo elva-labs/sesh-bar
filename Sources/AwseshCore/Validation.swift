@@ -36,8 +36,10 @@ public enum AwseshValidation {
         }
     }
 
+    /// Looser than awsesh 1.6, which wants a two-letter prefix and so refuses
+    /// the European Sovereign Cloud's `eusc-de-east-1`.
     public static func region(_ region: String) throws {
-        guard matches(region, #"\A[a-z]{2}(?:-[a-z]+)+-[0-9]+\z"#) else { throw Failure.region(region) }
+        guard matches(region, #"\A[a-z]{2,}(?:-[a-z]+)+-[0-9]+\z"#) else { throw Failure.region(region) }
     }
 
     /// A CLI profile name for a role or session. Applies when a name is saved:

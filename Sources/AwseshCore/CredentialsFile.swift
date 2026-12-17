@@ -2,7 +2,8 @@ import Foundation
 
 /// Editor for the `~/.aws/credentials` INI file. Only the named sections are
 /// replaced; every other byte, including comments, order and line endings,
-/// stays as it was. A section runs from its header to the next header.
+/// stays as it was. A section runs from its header to the next header, less
+/// any comments right above that: they're taken to be about what follows.
 public enum CredentialsFile {
     struct Profile {
         let name: String
@@ -88,12 +89,19 @@ public enum CredentialsFile {
 
     // MARK: - INI
 
-    /// Section headers with the offset of the line each one starts on.
-    private static func sections(_ contents: Data) -> [(name: String, offset: Int)] {
+    /// Section names with the offsets their header line starts on and their
+    /// content ends at. Comments that end a section, with the blank lines
+    /// between and after them, lie past `end`.
+    private static func sections(_ contents: Data) -> [(name: String, offset: Int, end: Int)] {
         let bytes = [UInt8](contents)
         let (tab, space, lf, cr) = (UInt8(9), UInt8(32), UInt8(10), UInt8(13))
-        var sections: [(String, Int)] = []
+        var sections: [(name: String, offset: Int, end: Int)] = []
         var start = 0
+        var comments: Int? // where the run of comments and blank lines being read starts
+        func endSection(at offset: Int) {
+            if !sections.isEmpty { sections[sections.count - 1].end = comments ?? offset }
+            comments = nil
+        }
         while start < bytes.count {
             let end = bytes[start...].firstIndex { $0 == lf || $0 == cr } ?? bytes.count
             let line = bytes[start..<end]
@@ -103,11 +111,18 @@ public enum CredentialsFile {
                 let rest = header[(close + 1)...].first { $0 != tab && $0 != space }
                 if rest == nil || rest == UInt8(ascii: ";") || rest == UInt8(ascii: "#") {
                     let name = String(decoding: header[(header.startIndex + 1)..<close], as: UTF8.self)
-                    sections.append((AwseshValidation.trimmed(name), start))
+                    endSection(at: start)
+                    sections.append((AwseshValidation.trimmed(name), start, bytes.count))
                 }
+            }
+            if header.first == UInt8(ascii: ";") || header.first == UInt8(ascii: "#") {
+                comments = comments ?? start
+            } else if !header.isEmpty {
+                comments = nil
             }
             start = end + 1
         }
+        endSection(at: bytes.count)
         return sections
     }
 
@@ -119,14 +134,15 @@ public enum CredentialsFile {
         var updated = Data(original.prefix(sections.first?.offset ?? original.count))
         for (index, section) in sections.enumerated() {
             let name = Array(section.name.utf8)
+            let next = index + 1 < sections.count ? sections[index + 1].offset : original.count
+            var kept = section.offset
             if let match = pending.firstIndex(where: { $0.name == name }) {
                 // Later duplicates of the section are dropped.
                 updated.append(pending[match].contents)
                 pending[match].contents = Data()
-            } else {
-                let end = index + 1 < sections.count ? sections[index + 1].offset : original.count
-                updated.append(original.dropFirst(section.offset).prefix(end - section.offset))
+                kept = section.end
             }
+            updated.append(original.dropFirst(kept).prefix(next - kept))
         }
         for (_, contents) in pending where !contents.isEmpty {
             if let last = updated.last, last != UInt8(ascii: "\n") { updated.append(Data(newline.utf8)) }
@@ -170,12 +186,12 @@ public enum CredentialsFile {
 
     private static func checkCollisions(awsDir: String, credentials: Data?,
                                         targets: [String: Bool]) throws {
-        for (name, _) in sections(credentials ?? Data()) where targets[name] == false {
+        for (name, _, _) in sections(credentials ?? Data()) where targets[name] == false {
             throw AwseshStorageError.conflict(
                 "AWS credentials profile \(name) already exists and is not tracked for this access set member")
         }
         let config = try readFollowingLinks(Files.join(awsDir, "config")) ?? Data()
-        for (name, _) in sections(config) {
+        for (name, _, _) in sections(config) {
             guard let profile = configProfile(name), targets[profile] != nil else { continue }
             throw AwseshStorageError.conflict("AWS config profile \(profile) already exists")
         }

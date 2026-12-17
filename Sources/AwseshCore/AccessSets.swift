@@ -34,6 +34,17 @@ public struct AccessSet: Hashable, Sendable, Identifiable {
     public let liveProfiles: [CredentialInfo]
     public var id: String { name }
 
+    /// The members that are live as the set defines them now. Fewer than
+    /// `members` when some expired, or the set was edited since it was assumed.
+    public var liveMembers: [AccessSetMember] {
+        members.filter { member in
+            liveProfiles.contains {
+                $0.profileName == member.alias && $0.sessionName == member.sessionName
+                    && $0.accountId == member.accountId && $0.roleName == member.roleName
+            }
+        }
+    }
+
     var definition: AccessSetDefinition {
         AccessSetDefinition(name: name, profiles: members.map(\.binding))
     }

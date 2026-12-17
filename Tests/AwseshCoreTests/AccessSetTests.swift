@@ -92,6 +92,17 @@ final class AccessSetEditingTests: XCTestCase {
         XCTAssertEqual(try set("old").members.map(\.alias), ["a", "b"])
     }
 
+    func testDuplicateAccountsMayShrinkDuringARename() throws {
+        let bindings = [member("a", prod), member("b", prod, role: "Dev"), member("c", prod, role: "Ops")]
+        let encoded = try AwseshJSON.encode(AccessSetDefinition(name: "old", profiles: bindings.map(\.binding)))
+        try sandbox.write(String(decoding: encoded, as: UTF8.self), to: "\(folder)/group-old.json")
+        let original = try set("old")
+        XCTAssertThrowsError(try service.saveAccessSet(name: "new", members: bindings, original: original))
+        try service.saveAccessSet(name: "new", members: Array(bindings.prefix(2)), original: original)
+        XCTAssertEqual(service.accessSets().sets.map(\.name), ["new"])
+        XCTAssertEqual(try set("new").members.map(\.alias), ["a", "b"])
+    }
+
     func testRenameConflictsAndRemoval() throws {
         try service.saveAccessSet(name: "one", members: [member("a", prod)])
         try service.saveAccessSet(name: "two", members: [])
@@ -194,6 +205,33 @@ final class AccessSetActivationTests: XCTestCase {
         try sandbox.activate(prod, role: "Dev", profile: "team-dev")
         try await assertRefused("tracked for a different account, role, or SSO session")
         XCTAssertEqual(sso.calls, [])
+    }
+
+    /// The user can't see or clear an expired credential, so it mustn't block.
+    func testAnExpiredCredentialGivesItsProfileUp() async throws {
+        try sandbox.write("""
+            [{"profileName":"team-dev","sessionName":"Elva","accountId":"\(dev)","accountName":"dev","roleName":"Old",\
+            "expiration":"2020-01-01T00:00:00.000Z","isDefault":false}]
+            """, to: "data/storage/credentials/active.json")
+        try sandbox.write("[team-dev]\naws_access_key_id = OLD\n", to: "aws/credentials")
+        try await service.assumeAccessSet(named: "team")
+        XCTAssertFalse(try sandbox.text("aws/credentials").contains("OLD"))
+        let tracked = try sandbox.store.credentials.state().active.map(\.credential)
+        XCTAssertEqual(tracked.filter { $0.profileName == "team-dev" }.map(\.roleName), ["Dev"])
+    }
+
+    func testEditedMembersAreNotLive() async throws {
+        try await service.assumeAccessSet(named: "team")
+        let assumed = try XCTUnwrap(set)
+        XCTAssertEqual(assumed.liveMembers, assumed.members)
+
+        // The same number of members, but one was never assumed.
+        var edited = members
+        edited[1].roleName = "Admin"
+        try service.saveAccessSet(name: "team", members: edited, original: assumed)
+        XCTAssertEqual(set?.isCurrent, true)
+        XCTAssertEqual(set?.liveProfiles.count, 3)
+        XCTAssertEqual(set?.liveMembers.map(\.alias), ["team-prod", "team-other"])
     }
 
     func testOneFailingMemberStopsTheSet() async throws {

@@ -78,7 +78,7 @@ struct SettingsView: View {
                             HStack(spacing: 6) {
                                 Text(set.name)
                                 if set.isCurrent {
-                                    Text("Active").font(.caption).foregroundStyle(.green)
+                                    Text(set.activeLabel).font(.caption).foregroundStyle(set.activeTint)
                                 }
                             }
                             Text(set.members.isEmpty ? "Empty" : set.members.map(\.alias).joined(separator: ", "))
