@@ -50,6 +50,19 @@ enum JSONValue: Codable, Hashable, Sendable {
         return nil
     }
 
+    var int: Int? {
+        switch self {
+        case .integer(let value): return Int(value)
+        case .number(let value): return Int(exactly: value.rounded(.towardZero))
+        default: return nil
+        }
+    }
+
+    var array: [JSONValue]? {
+        if case .array(let value) = self { return value }
+        return nil
+    }
+
     var object: JSONObject? {
         if case .object(let value) = self { return value }
         return nil

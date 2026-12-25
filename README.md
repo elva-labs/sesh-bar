@@ -2,7 +2,7 @@
 
 Native macOS menu-bar switcher for AWS SSO accounts and roles — the fastest way to change which AWS account your terminal talks to.
 
-Built on the same on-disk state as [`awsesh`](https://github.com/elva-labs/awsesh): sessions, cached tokens, preferred roles, access sets, and `~/.aws/credentials` are fully shared, so the CLI and the menu bar stay in sync. No CLI dependency — SSO device-code login, account/role listing, and credential fetch run natively via the AWS SDK for Swift.
+Built on the same on-disk state as [`awsesh`](https://github.com/elva-labs/awsesh): sessions, cached tokens, preferred roles, access sets, and `~/.aws/credentials` are fully shared, so the CLI and the menu bar stay in sync. No CLI dependency — SSO device-code login, account/role listing, and credential fetch run natively over URLSession, without the AWS SDK.
 
 awsesh doesn't have to be installed. If you use both, you need **awsesh 1.6 or later**: older releases can't read the credential state sesh-bar writes.
 
@@ -31,7 +31,7 @@ A signed/notarized release and a Homebrew cask (`elva-labs/elva`) are on the way
 
 ## Architecture
 
-- `AwseshCore` — Swift port of [`@awsesh/core`](https://github.com/elva-labs/awsesh): byte-format-compatible storage (`~/.config/awsesh` incl. access sets, `~/.local/share/awsesh`, `~/.aws/credentials`) plus SSO/SSO-OIDC via AWS SDK for Swift. Fully unit-tested, including an opt-in `AWSESH_REAL=1` suite against real files.
+- `AwseshCore` — Swift port of [`@awsesh/core`](https://github.com/elva-labs/awsesh): byte-format-compatible storage (`~/.config/awsesh` incl. access sets, `~/.local/share/awsesh`, `~/.aws/credentials`) plus the few SSO and SSO-OIDC calls it needs (`SSOClient`). Fully unit-tested, including an opt-in `AWSESH_REAL=1` suite against real files.
 - `SeshBar` — AppKit status item + SwiftUI popover/settings.
 
 ## License
