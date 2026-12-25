@@ -1,5 +1,3 @@
-import AWSSSO
-import AWSSSOOIDC
 import Foundation
 
 public struct SSOLoginInfo: Sendable {
@@ -24,14 +22,16 @@ public struct TokenResult: Sendable {
 /// signed out of the organization) — the local cache is then worthless.
 public func isTokenRejection(_ error: Error) -> Bool {
     if case SSOServiceError.tokenRejected = error { return true }
-    return error is AWSSSO.UnauthorizedException || error is AWSSSOOIDC.AccessDeniedException
+    return (error as? SSORequestError)?.isTokenRejection ?? false
 }
 
 public enum SSOServiceError: LocalizedError {
     case deviceCodeExpired
-    /// For providers other than the AWS SDK to report a rejected SSO token.
+    /// For providers other than `SSOService` to report a rejected SSO token.
     case tokenRejected
     case missingField(String)
+    /// AWS reported success, but the body wasn't a JSON object.
+    case unreadableResponse
     case noCredentials(accountId: String, roleName: String)
 
     public var errorDescription: String? {
@@ -42,6 +42,8 @@ public enum SSOServiceError: LocalizedError {
             return "AWS rejected the sign-in."
         case .missingField(let name):
             return "AWS response was missing \(name)."
+        case .unreadableResponse:
+            return "AWS sent a response that couldn't be read."
         case .noCredentials(let accountId, let roleName):
             return "No credentials returned for \(accountId)/\(roleName)."
         }
@@ -53,112 +55,112 @@ public enum SSOServiceError: LocalizedError {
 /// grants look identical across the CLI, the Glaze app, and this app),
 /// paginated account/role listing, and role-credential fetch.
 public struct SSOService: Sendable {
-    public let region: String
+    public var region: String { client.region }
+    private let client: SSOClient
 
     public init(region: String) {
-        self.region = region
+        self.init(client: SSOClient(region: region))
     }
 
-    private func oidcClient() throws -> SSOOIDCClient {
-        try SSOOIDCClient(region: region)
-    }
-
-    private func ssoClient() throws -> SSOClient {
-        try SSOClient(region: region)
+    init(client: SSOClient) {
+        self.client = client
     }
 
     // MARK: - Device-code login
 
     public func startLogin(startUrl: String) async throws -> SSOLoginInfo {
-        let oidc = try oidcClient()
-        let registration = try await oidc.registerClient(input: RegisterClientInput(
-            clientName: "awsesh", clientType: "public"))
-        guard let clientId = registration.clientId,
-              let clientSecret = registration.clientSecret else {
+        let registration = try await client.post("/client/register", [
+            "clientName": "awsesh", "clientType": "public",
+        ])
+        guard let clientId = registration["clientId"]?.string,
+              let clientSecret = registration["clientSecret"]?.string else {
             throw SSOServiceError.missingField("client registration")
         }
-        let device = try await oidc.startDeviceAuthorization(input: StartDeviceAuthorizationInput(
-            clientId: clientId, clientSecret: clientSecret, startUrl: startUrl))
+        let device = try await client.post("/device_authorization", [
+            "clientId": clientId, "clientSecret": clientSecret, "startUrl": startUrl,
+        ])
         return SSOLoginInfo(
-            verificationUri: device.verificationUri ?? "",
-            verificationUriComplete: device.verificationUriComplete ?? "",
-            userCode: device.userCode ?? "",
-            deviceCode: device.deviceCode ?? "",
-            interval: device.interval == 0 ? 5 : device.interval,
+            verificationUri: device["verificationUri"]?.string ?? "",
+            verificationUriComplete: device["verificationUriComplete"]?.string ?? "",
+            userCode: device["userCode"]?.string ?? "",
+            deviceCode: device["deviceCode"]?.string ?? "",
+            interval: Self.seconds(device["interval"], default: 5),
             clientId: clientId,
             clientSecret: clientSecret,
-            expiresAt: Date().addingTimeInterval(TimeInterval(device.expiresIn == 0 ? 600 : device.expiresIn)),
+            expiresAt: Date().addingTimeInterval(TimeInterval(Self.seconds(device["expiresIn"], default: 600))),
             startUrl: startUrl)
     }
 
-    /// One poll attempt. Returns nil while the user hasn't finished the
-    /// browser flow yet (authorization pending / slow down), a token once
-    /// approved, and throws when the device code has expired.
+    /// One poll. Returns nil while the user hasn't finished the browser flow
+    /// yet (authorization pending / slow down), a token once approved, and
+    /// throws when the device code has expired. A poll that AWS fails to
+    /// answer is repeated no sooner than the next one would have been.
     public func pollForToken(_ info: SSOLoginInfo) async throws -> TokenResult? {
-        let oidc = try oidcClient()
         do {
-            let response = try await oidc.createToken(input: CreateTokenInput(
-                clientId: info.clientId,
-                clientSecret: info.clientSecret,
-                deviceCode: info.deviceCode,
-                grantType: "urn:ietf:params:oauth:grant-type:device_code"))
-            guard let token = response.accessToken else { return nil }
-            let expiresIn = response.expiresIn == 0 ? 28800 : response.expiresIn
+            let response = try await client.post("/token", [
+                "clientId": info.clientId,
+                "clientSecret": info.clientSecret,
+                "deviceCode": info.deviceCode,
+                "grantType": "urn:ietf:params:oauth:grant-type:device_code",
+            ], backoff: { _ in TimeInterval(info.interval) })
+            guard let token = response["accessToken"]?.string else { return nil }
+            let expiresIn = Self.seconds(response["expiresIn"], default: 28800)
             return TokenResult(token: token, expiresAt: Date().addingTimeInterval(TimeInterval(expiresIn)))
-        } catch is AuthorizationPendingException {
-            return nil
-        } catch is SlowDownException {
-            return nil
-        } catch is ExpiredTokenException {
-            throw SSOServiceError.deviceCodeExpired
+        } catch let error as SSORequestError {
+            if error.isOIDC("AuthorizationPendingException", "authorization_pending")
+                || error.isOIDC("SlowDownException", "slow_down") { return nil }
+            if error.isOIDC("ExpiredTokenException", "expired_token") { throw SSOServiceError.deviceCodeExpired }
+            throw error
         }
+    }
+
+    /// AWS leaves out a duration it has no value for; 0 means the same.
+    private static func seconds(_ value: JSONValue?, default fallback: Int) -> Int {
+        guard let seconds = value?.int, seconds > 0 else { return fallback }
+        return seconds
     }
 
     // MARK: - Accounts & roles
 
     public func listAccounts(token: String) async throws -> [Account] {
-        let sso = try ssoClient()
-        var accounts: [Account] = []
-        var nextToken: String? = nil
-        repeat {
-            let response = try await sso.listAccounts(input: ListAccountsInput(
-                accessToken: token, nextToken: nextToken))
-            for item in response.accountList ?? [] {
-                accounts.append(Account(
-                    accountId: item.accountId ?? "",
-                    name: item.accountName ?? "",
-                    roles: [], rolesLoaded: false))
-            }
-            nextToken = response.nextToken
-        } while nextToken != nil
-        return accounts.sorted { $0.name.localizedCompare($1.name) == .orderedAscending }
+        try await pages(of: "accountList", at: "/assignment/accounts", token: token)
+            .map { Account(accountId: $0["accountId"]?.string ?? "",
+                           name: $0["accountName"]?.string ?? "",
+                           roles: [], rolesLoaded: false) }
+            .sorted { $0.name.localizedCompare($1.name) == .orderedAscending }
     }
 
     public func listRoles(token: String, accountId: String) async throws -> [String] {
-        let sso = try ssoClient()
-        var roles: [String] = []
+        try await pages(of: "roleList", at: "/assignment/roles", token: token, accountId: accountId)
+            .compactMap { $0["roleName"]?.string }
+            .sorted()
+    }
+
+    /// The items of every page of a list.
+    private func pages(of list: String, at path: String, token: String,
+                       accountId: String? = nil) async throws -> [JSONObject] {
+        var items: [JSONObject] = []
         var nextToken: String? = nil
         repeat {
-            let response = try await sso.listAccountRoles(input: ListAccountRolesInput(
-                accessToken: token, accountId: accountId, nextToken: nextToken))
-            roles.append(contentsOf: (response.roleList ?? []).compactMap(\.roleName))
-            nextToken = response.nextToken
-        } while nextToken != nil
-        return roles.sorted()
+            let page = try await client.get(path, token: token, ["account_id": accountId, "next_token": nextToken])
+            items += page[list]?.array?.compactMap(\.object) ?? []
+            nextToken = page["nextToken"]?.string
+        } while nextToken?.isEmpty == false
+        return items
     }
 
     public func getCredentials(token: String, accountId: String, roleName: String) async throws -> RoleCredentials {
-        let sso = try ssoClient()
-        let response = try await sso.getRoleCredentials(input: GetRoleCredentialsInput(
-            accessToken: token, accountId: accountId, roleName: roleName))
-        guard let creds = response.roleCredentials else {
+        let response = try await client.get("/federation/credentials", token: token,
+                                            ["account_id": accountId, "role_name": roleName])
+        guard let credentials = response["roleCredentials"]?.object else {
             throw SSOServiceError.noCredentials(accountId: accountId, roleName: roleName)
         }
         return RoleCredentials(
-            accessKeyId: creds.accessKeyId ?? "",
-            secretAccessKey: creds.secretAccessKey ?? "",
-            sessionToken: creds.sessionToken ?? "",
-            expiration: Date(timeIntervalSince1970: TimeInterval(creds.expiration) / 1000))
+            accessKeyId: credentials["accessKeyId"]?.string ?? "",
+            secretAccessKey: credentials["secretAccessKey"]?.string ?? "",
+            sessionToken: credentials["sessionToken"]?.string ?? "",
+            // Milliseconds, unlike every other time in these APIs.
+            expiration: Date(timeIntervalSince1970: TimeInterval(credentials["expiration"]?.int ?? 0) / 1000))
     }
 
     // MARK: - Portal URLs (pure)

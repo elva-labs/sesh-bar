@@ -282,8 +282,7 @@ final class RevokedTokenTests: XCTestCase {
         let paths = AwseshPaths(configDir: base.appending(path: "c"),
                                 dataDir: base.appending(path: "d"),
                                 awsDir: base.appending(path: "a"))
-        // isTokenRejection can't be triggered without the real AWS types, so
-        // inject a provider factory whose service maps the stub's error.
+        // SSOPortalTests covers a real rejection; this stub fails in another way.
         let service = AwseshService(store: AwseshStore(paths: paths),
                                     starred: StarredStore(directory: base.appending(path: "s")),
                                     sessionProfiles: SessionProfileStore(directory: base.appending(path: "s")),

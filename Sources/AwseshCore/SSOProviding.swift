@@ -1,7 +1,7 @@
 import Foundation
 
 /// The network surface `AwseshService` needs — implemented by `SSOService`
-/// (AWS SDK) in the app and by stubs in tests.
+/// in the app and by stubs in tests.
 public protocol SSOProviding: Sendable {
     func startLogin(startUrl: String) async throws -> SSOLoginInfo
     func pollForToken(_ info: SSOLoginInfo) async throws -> TokenResult?
